@@ -4,3 +4,8 @@
 #
 # Example:
 # CVE-0000-00000  # bundled by <tool> <version>; upstream fix pending; revisit 2027-01-15
+
+# cross-spawn 7.0.6 in Hermes's own node_modules (installed by the upstream Hermes installer). The
+# flaw is command injection when spawning Windows batch files; these are Linux-only images and the
+# fix has to come from Hermes upstream. Revisit by 2027-03-01.
+CVE-2026-137199
