@@ -420,6 +420,8 @@ jobs:
         run: |
           set -euo pipefail
           # One `-t` per tag from metadata-action, and one source ref per per-arch digest file.
+          # Word splitting is intended: one "-t tag" pair per tag and one ref per digest file.
+          # shellcheck disable=SC2046
           docker buildx imagetools create \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "${DOCKER_METADATA_OUTPUT_JSON}") \
             $(printf "${REGISTRY}/${HARNESS_IMAGE}@sha256:%s " *)
@@ -563,6 +565,8 @@ jobs:
         working-directory: /tmp/digests
         run: |
           set -euo pipefail
+          # Word splitting is intended: one "-t tag" pair per tag and one ref per digest file.
+          # shellcheck disable=SC2046
           docker buildx imagetools create \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "${DOCKER_METADATA_OUTPUT_JSON}") \
             $(printf "${REGISTRY}/${PAPERCLIP_IMAGE}@sha256:%s " *)
