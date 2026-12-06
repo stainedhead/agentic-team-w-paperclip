@@ -251,6 +251,25 @@ a past entry in place.
   store; mutations remain with Hermes's CLI. If the store is unreadable, the bootstrap warns and
   leaves jobs untouched rather than risking a duplicate.
 
+## ADR-0018: Rebuild weekly for hygiene and gate publishing on a vulnerability scan
+- **Status**: Accepted (2026-12-06)
+- **Context**: The images install Hermes, OMP, OpenCode and Paperclip from upstream "latest"
+  installers on a Debian slim base, and were rebuilt only when this repository changed. Weeks without
+  a commit meant weeks without base-image or tool patches, and nothing checked published images for
+  known vulnerabilities.
+- **Decision**: Run the existing workflow weekly (Mondays 09:17 UTC) and on manual dispatch as a
+  hygiene build: fresh base pull, no layer cache, every lint and smoke gate, then a Trivy scan that
+  fails on fixable `CRITICAL` findings and reports fixable `HIGH`. Publish only from `main` or a
+  release, add a `<YYYYMMDD>` tag, and attach a GitHub build-provenance attestation to each manifest.
+  Keep the default token read-only and grant `packages: write`, `id-token: write` and
+  `attestations: write` only to the jobs that need them. Pin every action to a commit SHA and let
+  Dependabot propose updates. Schedule after `agent-team-ready-container`'s weekly build instead of
+  triggering across repositories, which would need a stored token.
+- **Consequences**: A published image is at most a week behind upstream patches, and only images
+  that passed the gates are published. A new fixable `CRITICAL` in an upstream tool blocks
+  publishing until it is fixed or accepted in `.trivyignore` with a reason. Rebuilding an unchanged
+  commit moves its `sha-` and `latest` tags, so deployments should pin a digest.
+
 ## Open (not decided)
 - **Full local networking/service-discovery/identity-store design** equivalent to the AWS
   architecture in sections 1-6 — narrowed out of scope for this product (the swarm owner's concern

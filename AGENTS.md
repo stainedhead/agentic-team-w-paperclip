@@ -74,6 +74,10 @@ tree and no unit-test suite — the "code" is Dockerfiles, shell entrypoints, an
 - `shellcheck` on every shell script, `hadolint` on both Dockerfiles.
 - A `smoke-build` job that builds both images single-arch, runs them, and asserts uid 1000, every tool
   on `PATH` after the privilege drop, and a working `instance.yaml` bootstrap.
+- A Trivy scan of both smoke-built images that fails on fixable `CRITICAL` findings (exceptions in
+  `.trivyignore`, each with a reason).
+- A weekly hygiene rebuild (Mondays 09:17 UTC, or manual dispatch) that rebuilds without cache and
+  publishes only if every gate passes (ADR-0018).
 
 Locally: `bash -n` on the scripts, and `docker build images/harness` (note the context — ADR-0012).
 The bootstrap can be exercised without starting Hermes by sourcing it:

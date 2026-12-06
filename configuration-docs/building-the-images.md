@@ -92,10 +92,13 @@ again — follow that pattern if you add privileged steps to it.
 Retag and push, or fork `.github/workflows/build-and-publish.yml` and change the `REGISTRY` /
 `*_IMAGE` environment variables at the top. The workflow's structure is worth keeping:
 
-- **`lint`** — shellcheck on the entrypoints and bootstrap, hadolint on both Dockerfiles.
+- **`lint`** — shellcheck on the entrypoints and bootstrap, hadolint on both Dockerfiles, actionlint
+  on the workflow.
 - **`smoke-build`** — single-arch build of both images, loaded and actually *run*, asserting the
   container comes up as uid 1000, every tool is on `PATH` after the privilege drop, and the
-  `instance.yaml` bootstrap writes a config. Nothing is pushed. This catches the failures static
+  `instance.yaml` bootstrap writes a config. Each image is then scanned with Trivy: fixable `HIGH`
+  and `CRITICAL` findings are listed in the run summary, and a fixable `CRITICAL` fails the run unless
+  it is listed with a reason in `.trivyignore`. Nothing is pushed. This catches the failures static
   analysis cannot.
 - **`build-harness` / `build-paperclip`** — one job per architecture, each on a **native runner** of
   that architecture (`ubuntu-latest` for amd64, `ubuntu-24.04-arm` for arm64), pushed **by digest with
@@ -103,7 +106,23 @@ Retag and push, or fork `.github/workflows/build-and-publish.yml` and change the
 - **`merge-harness` / `merge-paperclip`** — assemble the per-architecture digests into one tagged
   multi-arch manifest per image with `docker buildx imagetools create`, and apply the GHCR tags. The
   paperclip build is pinned to the harness *manifest* digest, so each architecture picks up its own
-  harness layer.
+  harness layer. Each manifest also gets a GitHub build-provenance attestation, signed with the run's
+  OIDC token; check it with `gh attestation verify oci://<image>@<digest> --repo <owner>/<repo>`.
+
+Publishing happens only from `main` (push, schedule or manual run) or a published release, using the
+run's short-lived `GITHUB_TOKEN` with `packages: write` granted only to the jobs that push. Tags are
+`latest`, `main`, `sha-<commit>` and the build date `<YYYYMMDD>`, plus the version for a release. A
+hygiene rebuild of an unchanged commit moves those tags, so pin deployments to a digest.
+
+### Weekly hygiene rebuild
+
+Every tool in these images comes from an upstream installer's latest release on top of
+`debian:bookworm-slim`, so an image is only as current as its last build. The workflow therefore also
+runs every Monday at 09:17 UTC, and on demand from the Actions tab (`workflow_dispatch`, with
+`refresh` on). That run pulls the base again, rebuilds without layer cache, runs every gate above and
+publishes only if all of them pass. It is scheduled after the `agent-team-ready-container` base image's
+own weekly rebuild, so a future move onto that base picks up its refresh without a cross-repository
+token.
 
 No QEMU anywhere — see ADR-0016. That matters for these images specifically: every tool installs by
 downloading and bootstrapping its own runtime, and emulating all of that was the dominant cost. If you
