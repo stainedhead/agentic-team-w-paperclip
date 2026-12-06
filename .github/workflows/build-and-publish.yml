@@ -24,6 +24,14 @@ name: Build and Publish Images
 # Only `push: branches: [main]` and `release: types: [published]` publish. A bare `tags: [...]` push
 # is intentionally not a separate trigger, since publishing a release also fires on the tag it is cut
 # from and both would double-publish. Pull requests run the lint and smoke-build gates only.
+#
+# ── Hygiene build ─────────────────────────────────────────────────────────────────────────────
+# Every tool here installs from an upstream "latest" installer on top of debian:bookworm-slim, so an
+# image is only as current as its last build. The weekly schedule (and workflow_dispatch with
+# `refresh`) rebuilds with no layer cache and a fresh base pull, runs every gate including the Trivy
+# vulnerability gate, and publishes only if all pass. It runs after agent-team-ready-container's
+# Monday hygiene build, so once these images are built FROM that base they pick up its refresh
+# without any cross-repository token.
 
 on:
   push:
@@ -32,7 +40,15 @@ on:
     branches: [main]
   release:
     types: [published]
-  workflow_dispatch: {}
+  schedule:
+    # Mondays 09:17 UTC, after agent-team-ready-container's 04:17 UTC hygiene build.
+    - cron: '17 9 * * 1'
+  workflow_dispatch:
+    inputs:
+      refresh:
+        description: Hygiene rebuild (fresh base pull, no layer cache)
+        type: boolean
+        default: true
 
 # Serialize runs per ref so two pushes landing close together cannot race over the same tags.
 # Without this, a second merge starts while the first is still publishing, and whichever finishes last
@@ -47,12 +63,16 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Least privilege: read-only by default. Only the jobs that push to GHCR get packages: write, and only
+# the manifest jobs get the OIDC token used to sign build-provenance attestations. Every action is
+# pinned to a commit SHA; Dependabot (.github/dependabot.yml) proposes updates.
 permissions:
   contents: read
-  packages: write
 
 env:
   REGISTRY: ghcr.io
+  # true on the weekly schedule and on a manual run with `refresh` (the default).
+  HYGIENE: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.refresh) }}
   HARNESS_IMAGE: ${{ github.repository }}/harness
   PAPERCLIP_IMAGE: ${{ github.repository }}/paperclip
 
@@ -63,7 +83,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Shellcheck all shell scripts
         # Both entrypoints source harness-bootstrap.sh by its in-container absolute path, which does
@@ -84,13 +104,16 @@ jobs:
       - name: Test startup helpers
         run: bash tests/startup_test.sh
 
+      - name: Lint workflows
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12 -color
+
       - name: Hadolint harness Dockerfile
-        uses: hadolint/hadolint-action@v3.5.0
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
         with:
           dockerfile: images/harness/Dockerfile
 
       - name: Hadolint paperclip Dockerfile
-        uses: hadolint/hadolint-action@v3.5.0
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
         with:
           dockerfile: images/paperclip/Dockerfile
 
@@ -126,22 +149,24 @@ jobs:
       LOCAL_REGISTRY: localhost:5000
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Docker Buildx
         # network=host lets the builder container reach the registry service on localhost:5000.
         # BuildKit and the Docker daemon both treat localhost registries as insecure/HTTP by default.
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           driver-opts: network=host
 
       - name: Build harness image (${{ matrix.arch }}, to the local registry)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: images/harness
           platforms: ${{ matrix.platform }}
           push: true
           tags: ${{ env.LOCAL_REGISTRY }}/harness:smoke
+          pull: true
+          no-cache: ${{ env.HYGIENE == 'true' }}
           cache-from: type=gha,scope=harness-${{ matrix.arch }}
           cache-to: type=gha,scope=harness-${{ matrix.arch }},mode=max
 
@@ -179,13 +204,49 @@ jobs:
             echo "ok: wrote ${HOME}/.hermes/.env"
           '
 
+      - name: Vulnerability report, harness image (fixable HIGH and CRITICAL, informational)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.LOCAL_REGISTRY }}/harness:smoke
+          scanners: vuln
+          timeout: 20m # the default 5m is too short for these images on the arm64 runner
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: table
+          output: trivy-harness.txt
+          exit-code: '0'
+
+      - name: Add harness vulnerability report to the summary
+        if: always()
+        run: |
+          if [ -f trivy-harness.txt ]; then
+            { echo "### Trivy, harness (${{ matrix.arch }}): fixable HIGH and CRITICAL"; echo '```'; head -c 60000 trivy-harness.txt; echo '```'; } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Vulnerability gate, harness image (fixable CRITICAL fails the build)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_SKIP_DB_UPDATE: 'true'
+          TRIVY_SKIP_JAVA_DB_UPDATE: 'true'
+        with:
+          image-ref: ${{ env.LOCAL_REGISTRY }}/harness:smoke
+          scanners: vuln
+          timeout: 20m # the default 5m is too short for these images on the arm64 runner
+          severity: CRITICAL
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          format: table
+          exit-code: '1'
+
       - name: Build paperclip image (${{ matrix.arch }}, FROM the harness image just built)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: images/paperclip
           platforms: ${{ matrix.platform }}
           push: true
           tags: ${{ env.LOCAL_REGISTRY }}/paperclip:smoke
+          pull: true
+          no-cache: ${{ env.HYGIENE == 'true' }}
           build-args: |
             BASE_IMAGE=${{ env.LOCAL_REGISTRY }}/harness:smoke
           cache-from: type=gha,scope=paperclip-${{ matrix.arch }}
@@ -212,6 +273,40 @@ jobs:
               || echo "note: no paperclipai shim on PATH; the entrypoint invokes it via npx"
           '
 
+      - name: Vulnerability report, paperclip image (fixable HIGH and CRITICAL, informational)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.LOCAL_REGISTRY }}/paperclip:smoke
+          scanners: vuln
+          timeout: 20m # the default 5m is too short for these images on the arm64 runner
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: table
+          output: trivy-paperclip.txt
+          exit-code: '0'
+
+      - name: Add paperclip vulnerability report to the summary
+        if: always()
+        run: |
+          if [ -f trivy-paperclip.txt ]; then
+            { echo "### Trivy, paperclip (${{ matrix.arch }}): fixable HIGH and CRITICAL"; echo '```'; head -c 60000 trivy-paperclip.txt; echo '```'; } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Vulnerability gate, paperclip image (fixable CRITICAL fails the build)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_SKIP_DB_UPDATE: 'true'
+          TRIVY_SKIP_JAVA_DB_UPDATE: 'true'
+        with:
+          image-ref: ${{ env.LOCAL_REGISTRY }}/paperclip:smoke
+          scanners: vuln
+          timeout: 20m # the default 5m is too short for these images on the arm64 runner
+          severity: CRITICAL
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          format: table
+          exit-code: '1'
+
   # ── Publish ─────────────────────────────────────────────────────────────────────────────────
   # Each image is built per architecture and pushed BY DIGEST only (no tag), then a merge job
   # assembles the per-arch digests into one tagged multi-arch manifest. Pushing by digest is what
@@ -219,7 +314,8 @@ jobs:
 
   build-harness:
     needs: [lint, smoke-build]
-    if: github.event_name != 'pull_request'
+    # Publish from main (push, schedule, dispatch) or a published release, never from a PR or a branch.
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.event_name == 'release')
     strategy:
       fail-fast: false
       matrix:
@@ -231,15 +327,18 @@ jobs:
             platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -247,13 +346,13 @@ jobs:
 
       - name: Extract metadata (labels only; tags are applied by the merge job)
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.HARNESS_IMAGE }}
 
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: images/harness
           platforms: ${{ matrix.platform }}
@@ -270,7 +369,7 @@ jobs:
           touch "/tmp/digests/${digest#sha256:}"
 
       - name: Upload digest
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: digests-harness-${{ matrix.arch }}
           path: /tmp/digests/*
@@ -280,6 +379,11 @@ jobs:
   merge-harness:
     needs: build-harness
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write     # keyless signing of the provenance attestation
+      attestations: write
     outputs:
       # The multi-arch manifest digest, used to pin the paperclip image's base (ADR-0006). Pinning to
       # the manifest rather than one architecture's image means each paperclip arch build resolves the
@@ -287,17 +391,17 @@ jobs:
       digest: ${{ steps.manifest.outputs.digest }}
     steps:
       - name: Download digests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: /tmp/digests
           pattern: digests-harness-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -305,7 +409,7 @@ jobs:
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.HARNESS_IMAGE }}
           tags: |
@@ -313,12 +417,15 @@ jobs:
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value={{date 'YYYYMMDD'}},enable={{is_default_branch}}
 
       - name: Create multi-arch manifest
         working-directory: /tmp/digests
         run: |
           set -euo pipefail
           # One `-t` per tag from metadata-action, and one source ref per per-arch digest file.
+          # Word splitting is intended: one "-t tag" pair per tag and one ref per digest file.
+          # shellcheck disable=SC2046
           docker buildx imagetools create \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "${DOCKER_METADATA_OUTPUT_JSON}") \
             $(printf "${REGISTRY}/${HARNESS_IMAGE}@sha256:%s " *)
@@ -337,6 +444,25 @@ jobs:
         run: |
           docker buildx imagetools inspect "${REGISTRY}/${HARNESS_IMAGE}:sha-${GITHUB_SHA}"
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.HARNESS_IMAGE }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+
+      - name: Summary
+        env:
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: |
+          {
+            echo "### Published ${HARNESS_IMAGE}"
+            echo "- Image: \`${REGISTRY}/${HARNESS_IMAGE}@${DIGEST}\`"
+            echo "- Tags: $(jq -r '.tags | join(", ")' <<< "${DOCKER_METADATA_OUTPUT_JSON}")"
+            echo "- Hygiene rebuild: ${HYGIENE}"
+            echo "- Verify: \`gh attestation verify oci://${REGISTRY}/${HARNESS_IMAGE}@${DIGEST} --repo ${GITHUB_REPOSITORY}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
   build-paperclip:
     needs: merge-harness
     strategy:
@@ -350,15 +476,18 @@ jobs:
             platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -366,13 +495,13 @@ jobs:
 
       - name: Extract metadata (labels only; tags are applied by the merge job)
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.PAPERCLIP_IMAGE }}
 
       - name: Build and push by digest (FROM the harness manifest, digest-pinned)
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: images/paperclip
           platforms: ${{ matrix.platform }}
@@ -391,7 +520,7 @@ jobs:
           touch "/tmp/digests/${digest#sha256:}"
 
       - name: Upload digest
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: digests-paperclip-${{ matrix.arch }}
           path: /tmp/digests/*
@@ -401,19 +530,24 @@ jobs:
   merge-paperclip:
     needs: build-paperclip
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download digests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: /tmp/digests
           pattern: digests-paperclip-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -421,7 +555,7 @@ jobs:
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.PAPERCLIP_IMAGE }}
           tags: |
@@ -429,18 +563,50 @@ jobs:
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value={{date 'YYYYMMDD'}},enable={{is_default_branch}}
 
       - name: Create multi-arch manifest
         working-directory: /tmp/digests
         run: |
           set -euo pipefail
+          # Word splitting is intended: one "-t tag" pair per tag and one ref per digest file.
+          # shellcheck disable=SC2046
           docker buildx imagetools create \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "${DOCKER_METADATA_OUTPUT_JSON}") \
             $(printf "${REGISTRY}/${PAPERCLIP_IMAGE}@sha256:%s " *)
 
+      - name: Capture manifest digest
+        id: manifest
+        run: |
+          set -euo pipefail
+          digest="$(docker buildx imagetools inspect \
+            "${REGISTRY}/${PAPERCLIP_IMAGE}:sha-${GITHUB_SHA}" \
+            --format '{{json .Manifest}}' | jq -r '.digest')"
+          echo "paperclip manifest digest: ${digest}"
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+
       - name: Report
         run: |
           docker buildx imagetools inspect "${REGISTRY}/${PAPERCLIP_IMAGE}:sha-${GITHUB_SHA}"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.PAPERCLIP_IMAGE }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+
+      - name: Summary
+        env:
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: |
+          {
+            echo "### Published ${PAPERCLIP_IMAGE}"
+            echo "- Image: \`${REGISTRY}/${PAPERCLIP_IMAGE}@${DIGEST}\`"
+            echo "- Tags: $(jq -r '.tags | join(", ")' <<< "${DOCKER_METADATA_OUTPUT_JSON}")"
+            echo "- Hygiene rebuild: ${HYGIENE}"
+            echo "- Verify: \`gh attestation verify oci://${REGISTRY}/${PAPERCLIP_IMAGE}@${DIGEST} --repo ${GITHUB_REPOSITORY}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
 
 # Note: there is deliberately no separate "create a release" job. CI/CD supports cutting GitHub
 # Releases by reacting correctly to a release a maintainer publishes (via the UI or
